@@ -473,36 +473,86 @@ LOCAL void arkime_http_curlm_check_multi_info(ArkimeHttpServer_t *server)
     }
 }
 /******************************************************************************/
-LOCAL gboolean arkime_http_watch_callback(int fd, GIOCondition condition, gpointer serverV)
+/* Per-socket tracking for curl_multi_socket GSource integration.
+ * Instead of creating/destroying a GIOChannel watch on every socket state
+ * change, we maintain a single GSource and use g_source_add_unix_fd /
+ * g_source_modify_unix_fd / g_source_remove_unix_fd to update the poll
+ * conditions in place. This avoids a glib2 2.84+ issue where rapid
+ * GIOChannel create/destroy cycles cause the main loop to lose track of
+ * socket events. */
+typedef struct {
+    GSource                    *source;
+    ArkimeHttpServer_t         *server;
+    curl_socket_t               fd;
+    gpointer                    tag;
+} ArkimeCurlSocketWatch_t;
+
+LOCAL gboolean arkime_http_socket_source_prepare(GSource *UNUSED(source), gint *timeout)
 {
-    ArkimeHttpServer_t        *server = serverV;
-
-    int action = ((condition & G_IO_IN) ? CURL_CSELECT_IN : 0) |
-                 ((condition & G_IO_OUT) ? CURL_CSELECT_OUT : 0) |
-                 ((condition & (G_IO_HUP | G_IO_ERR)) ? CURL_CSELECT_ERR : 0);
-
-    curl_multi_socket_action(server->multi, fd, action, &server->multiRunning);
-    arkime_http_curlm_check_multi_info(server);
-    return TRUE;
+    *timeout = -1;
+    return FALSE;
 }
-/******************************************************************************/
-LOCAL int arkime_http_curlm_socket_callback(CURL *UNUSED(easy), curl_socket_t fd, int what, void *serverV, void *evP)
+
+LOCAL gboolean arkime_http_socket_source_check(GSource *source)
 {
-    ArkimeHttpServer_t        *server = serverV;
-    long                       ev = (long)evP;
+    ArkimeCurlSocketWatch_t *watch = (ArkimeCurlSocketWatch_t *)source;
+    return g_source_query_unix_fd(source, watch->tag) != 0;
+}
 
-    switch (what) {
-    case CURL_POLL_REMOVE:
-        g_source_remove(ev);
-        curl_multi_assign(server->multi, fd, 0);
-        break;
-    default:
-        if (ev != 0) {
-            g_source_remove(ev);
+LOCAL gboolean arkime_http_socket_source_dispatch(GSource *source, GSourceFunc UNUSED(callback), gpointer UNUSED(user_data))
+{
+    ArkimeCurlSocketWatch_t *watch = (ArkimeCurlSocketWatch_t *)source;
+    GIOCondition revents = g_source_query_unix_fd(source, watch->tag);
+
+    int action = ((revents & G_IO_IN) ? CURL_CSELECT_IN : 0) |
+                 ((revents & G_IO_OUT) ? CURL_CSELECT_OUT : 0) |
+                 ((revents & (G_IO_HUP | G_IO_ERR)) ? CURL_CSELECT_ERR : 0);
+
+    curl_multi_socket_action(watch->server->multi, watch->fd, action, &watch->server->multiRunning);
+    arkime_http_curlm_check_multi_info(watch->server);
+    return G_SOURCE_CONTINUE;
+}
+
+LOCAL GSourceFuncs arkime_http_socket_source_funcs = {
+    .prepare  = arkime_http_socket_source_prepare,
+    .check    = arkime_http_socket_source_check,
+    .dispatch = arkime_http_socket_source_dispatch,
+    .finalize = NULL,
+};
+
+/******************************************************************************/
+LOCAL int arkime_http_curlm_socket_callback(CURL *UNUSED(easy), curl_socket_t fd, int what, void *serverV, void *socketDataP)
+{
+    ArkimeHttpServer_t         *server = serverV;
+    ArkimeCurlSocketWatch_t    *watch = (ArkimeCurlSocketWatch_t *)socketDataP;
+
+    if (what == CURL_POLL_REMOVE) {
+        if (watch) {
+            g_source_remove_unix_fd(watch->source, watch->tag);
+            g_source_destroy(watch->source);
+            g_source_unref(watch->source);
+            curl_multi_assign(server->multi, fd, NULL);
         }
+        return 0;
+    }
 
-        ev = arkime_watch_fd(fd, ((what & CURL_POLL_IN) ? ARKIME_GIO_READ_COND : 0) | ((what & CURL_POLL_OUT) ? ARKIME_GIO_WRITE_COND : 0), arkime_http_watch_callback, server);
-        curl_multi_assign(server->multi, fd, (void *)ev);
+    GIOCondition cond = ((what & CURL_POLL_IN) ? G_IO_IN : 0) |
+                        ((what & CURL_POLL_OUT) ? G_IO_OUT : 0) |
+                        G_IO_ERR | G_IO_HUP;
+
+    if (watch) {
+        /* Existing socket — just update the poll conditions in place */
+        g_source_modify_unix_fd(watch->source, watch->tag, cond);
+    } else {
+        /* New socket — create a GSource and register the fd */
+        GSource *source = g_source_new(&arkime_http_socket_source_funcs, sizeof(ArkimeCurlSocketWatch_t));
+        watch = (ArkimeCurlSocketWatch_t *)source;
+        watch->source = source;
+        watch->server = server;
+        watch->fd     = fd;
+        watch->tag    = g_source_add_unix_fd(source, fd, cond);
+        g_source_attach(source, NULL);
+        curl_multi_assign(server->multi, fd, watch);
     }
 
     return 0;

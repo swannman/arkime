@@ -481,7 +481,7 @@ LOCAL void arkime_http_curlm_check_multi_info(ArkimeHttpServer_t *server)
  * GIOChannel create/destroy cycles cause the main loop to lose track of
  * socket events. */
 typedef struct {
-    GSource                    *source;
+    GSource                     source;  /* must be first — extended GSource */
     ArkimeHttpServer_t         *server;
     curl_socket_t               fd;
     gpointer                    tag;
@@ -528,9 +528,9 @@ LOCAL int arkime_http_curlm_socket_callback(CURL *UNUSED(easy), curl_socket_t fd
 
     if (what == CURL_POLL_REMOVE) {
         if (watch) {
-            g_source_remove_unix_fd(watch->source, watch->tag);
-            g_source_destroy(watch->source);
-            g_source_unref(watch->source);
+            g_source_remove_unix_fd(&watch->source, watch->tag);
+            g_source_destroy(&watch->source);
+            g_source_unref(&watch->source);
             curl_multi_assign(server->multi, fd, NULL);
         }
         return 0;
@@ -542,12 +542,11 @@ LOCAL int arkime_http_curlm_socket_callback(CURL *UNUSED(easy), curl_socket_t fd
 
     if (watch) {
         /* Existing socket — just update the poll conditions in place */
-        g_source_modify_unix_fd(watch->source, watch->tag, cond);
+        g_source_modify_unix_fd(&watch->source, watch->tag, cond);
     } else {
         /* New socket — create a GSource and register the fd */
         GSource *source = g_source_new(&arkime_http_socket_source_funcs, sizeof(ArkimeCurlSocketWatch_t));
         watch = (ArkimeCurlSocketWatch_t *)source;
-        watch->source = source;
         watch->server = server;
         watch->fd     = fd;
         watch->tag    = g_source_add_unix_fd(source, fd, cond);
